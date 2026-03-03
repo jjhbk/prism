@@ -302,31 +302,40 @@ class CurriculumMathDataset(Dataset):
         return self.size
 
     def __getitem__(self, idx: int) -> MathSample:
-        """Generate a problem on the fly."""
-        # Sample which generator to use
-        r = random.random()
-        cumulative = 0
-        chosen_gen, chosen_complexity = self._generators[0], 1
+        """Generate a problem deterministically based on index."""
+        # Seed RNG based on index for reproducibility
+        # This ensures same index always generates same problem
+        rng_state = random.getstate()
+        random.seed(idx + 42)  # +42 to avoid seed=0
 
-        for (gen, complexity), weight in zip(self._generators, self._weights):
-            cumulative += weight
-            if r <= cumulative:
-                chosen_gen = gen
-                chosen_complexity = complexity
-                break
+        try:
+            # Sample which generator to use
+            r = random.random()
+            cumulative = 0
+            chosen_gen, chosen_complexity = self._generators[0], 1
 
-        # Generate (retry if None returned e.g. no-real-roots quadratic)
-        sample = None
-        attempts = 0
-        while sample is None and attempts < 10:
-            sample = chosen_gen.generate(chosen_complexity)
-            attempts += 1
+            for (gen, complexity), weight in zip(self._generators, self._weights):
+                cumulative += weight
+                if r <= cumulative:
+                    chosen_gen = gen
+                    chosen_complexity = complexity
+                    break
 
-        if sample is None:
-            # Fallback to simple linear
-            sample = self.linear_gen.generate(1)
+            # Generate (retry if None returned e.g. no-real-roots quadratic)
+            sample = None
+            attempts = 0
+            while sample is None and attempts < 10:
+                sample = chosen_gen.generate(chosen_complexity)
+                attempts += 1
 
-        return sample
+            if sample is None:
+                # Fallback to simple linear
+                sample = self.linear_gen.generate(1)
+
+            return sample
+        finally:
+            # Restore RNG state
+            random.setstate(rng_state)
 
     @staticmethod
     def collate_fn(batch: List[MathSample]) -> dict:
@@ -351,11 +360,15 @@ class CurriculumMathDataset(Dataset):
 def generate_validation_set(
     n_problems: int = 500,
     feature_dim: int = 64,
-    seed: int = 42
+    seed: int = 42,
+    phase: int = 1
 ) -> List[MathSample]:
     """
     Generate a fixed validation set for consistent evaluation.
     Same seed = same problems every time.
+    
+    Args:
+        phase: Curriculum phase (1=linear only, 2=+sequences, 3=+quadratics)
     """
     random.seed(seed)
     
@@ -365,17 +378,30 @@ def generate_validation_set(
     
     val_set = []
     
-    # Mix of problem types and complexities
-    for _ in range(n_problems // 3):
-        val_set.append(linear_gen.generate(complexity=1))
-        val_set.append(linear_gen.generate(complexity=2))
-        
-        q = quadratic_gen.generate(complexity=2)
-        if q:
-            val_set.append(q)
-        
-        val_set.append(sequence_gen.generate(complexity=1))
-        val_set.append(sequence_gen.generate(complexity=2))
+    if phase == 1:
+        # Phase 1: Only linear equations (complexity 1 and 2)
+        for _ in range(n_problems // 2):
+            val_set.append(linear_gen.generate(complexity=1))
+            val_set.append(linear_gen.generate(complexity=2))
+    elif phase == 2:
+        # Phase 2: Linear + arithmetic sequences
+        for _ in range(n_problems // 4):
+            val_set.append(linear_gen.generate(complexity=1))
+            val_set.append(linear_gen.generate(complexity=2))
+            val_set.append(sequence_gen.generate(complexity=1))
+            val_set.append(sequence_gen.generate(complexity=2))
+    else:
+        # Phase 3: All problem types
+        for _ in range(n_problems // 3):
+            val_set.append(linear_gen.generate(complexity=1))
+            val_set.append(linear_gen.generate(complexity=2))
+            
+            q = quadratic_gen.generate(complexity=2)
+            if q:
+                val_set.append(q)
+            
+            val_set.append(sequence_gen.generate(complexity=1))
+            val_set.append(sequence_gen.generate(complexity=2))
 
     random.shuffle(val_set)
     return val_set[:n_problems]

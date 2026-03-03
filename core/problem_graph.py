@@ -205,16 +205,22 @@ class ProblemGraphBuilder:
         return self
 
     def build(self) -> ProblemGraph:
-        """Assemble the ProblemGraph."""
+        """Assemble the ProblemGraph with bidirectional edges."""
         node_features = torch.stack(self._node_features)  # [N, D]
         node_types = torch.tensor(self._node_types, dtype=torch.long)
 
         if self._edge_src:
+            # Add bidirectional edges: for each edge (src, dst), also add (dst, src)
+            # This allows information to flow both up and down the tree
+            all_src = self._edge_src + self._edge_dst  # forward + reverse
+            all_dst = self._edge_dst + self._edge_src  # forward + reverse
+            all_types = self._edge_types + self._edge_types  # same types for both directions
+
             edge_index = torch.tensor(
-                [self._edge_src, self._edge_dst],
+                [all_src, all_dst],
                 dtype=torch.long
             )
-            edge_types = torch.tensor(self._edge_types, dtype=torch.long)
+            edge_types = torch.tensor(all_types, dtype=torch.long)
         else:
             edge_index = torch.zeros(2, 0, dtype=torch.long)
             edge_types = torch.zeros(0, dtype=torch.long)

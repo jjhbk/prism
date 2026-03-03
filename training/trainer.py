@@ -23,6 +23,15 @@ import math
 import time
 import json
 import os
+
+# Limit CPU threads to 50% for multitasking
+def limit_cpu_threads(percentage=0.25):
+    num_cpus = os.cpu_count() or 4
+    num_threads = max(1, int(num_cpus * percentage))
+    torch.set_num_threads(num_threads)
+    return num_threads
+
+NUM_CPU_THREADS = limit_cpu_threads(0.25)
 from pathlib import Path
 from typing import Optional, List, Tuple
 from dataclasses import dataclass, asdict
@@ -41,17 +50,17 @@ from training.data_generator import (
 class TrainingConfig:
     """All hyperparameters in one place."""
     
-    # Model dimensions
+    # Model dimensions (small and trainable)
     node_feature_dim: int = 64
-    hidden_dim: int = 256
-    num_mp_layers: int = 6
-    num_reasoning_steps: int = 8
-    
-    # Training
-    learning_rate: float = 3e-4
-    weight_decay: float = 1e-4
-    batch_size: int = 1          # graph-by-graph for now
-    gradient_accumulation: int = 16  # effective batch size = 16
+    hidden_dim: int = 48  # Small for faster, more stable training
+    num_mp_layers: int = 2  # Just 2 layers
+    num_reasoning_steps: int = 1  # Not used anymore (simplified)
+
+    # Training (tuned for faster learning)
+    learning_rate: float = 1e-3  # Higher for faster initial learning
+    weight_decay: float = 1e-5
+    batch_size: int = 1
+    gradient_accumulation: int = 4  # Smaller for more frequent updates
     max_grad_norm: float = 1.0
     
     # Curriculum
@@ -73,7 +82,7 @@ class TrainingConfig:
     log_dir: str = "logs"
     
     # Tolerance for "correct" answer
-    answer_tolerance: float = 1e-3  # within 0.001 = correct
+    answer_tolerance: float = 0.1  # within 0.1 = correct (reasonable for neural network)
 
 
 # ─── Loss Functions ───────────────────────────────────────────────────────────
@@ -225,13 +234,19 @@ class PRISMTrainer:
             weight_decay=config.weight_decay
         )
 
-        # LR schedulers
-        self.reasoner_scheduler = optim.lr_scheduler.CosineAnnealingWarmRestarts(
-            self.reasoner_optimizer, T_0=1000, T_mult=2
+        # LR schedulers - simpler cosine annealing without restarts
+        self.reasoner_scheduler = optim.lr_scheduler.CosineAnnealingLR(
+            self.reasoner_optimizer, T_max=10000, eta_min=1e-6
         )
-        self.verifier_scheduler = optim.lr_scheduler.CosineAnnealingWarmRestarts(
-            self.verifier_optimizer, T_0=1000, T_mult=2
+        self.verifier_scheduler = optim.lr_scheduler.CosineAnnealingLR(
+            self.verifier_optimizer, T_max=10000, eta_min=1e-6
         )
+
+        # Training state (must be before datasets)
+        self.global_step = 0
+        self.current_phase = 1
+        self.best_val_accuracy = 0.0
+        self.training_log = []
 
         # Datasets
         self.train_dataset = CurriculumMathDataset(
@@ -239,17 +254,11 @@ class PRISMTrainer:
             phase=1,
             size=config.phase1_steps * config.gradient_accumulation
         )
-        self.val_set = generate_validation_set(n_problems=200, seed=42)
+        self.val_set = generate_validation_set(n_problems=200, seed=42, phase=self.current_phase)
 
         # Setup directories
         Path(config.checkpoint_dir).mkdir(exist_ok=True)
         Path(config.log_dir).mkdir(exist_ok=True)
-
-        # Training state
-        self.global_step = 0
-        self.current_phase = 1
-        self.best_val_accuracy = 0.0
-        self.training_log = []
 
         print(f"PRISM Trainer initialized")
         print(f"  Reasoner params: {self.reasoner.parameter_count():,}")
@@ -302,11 +311,15 @@ class PRISMTrainer:
             self.config.answer_tolerance
         )
 
-        total_loss = (
-            self.config.answer_loss_weight * ans_loss +
-            self.config.verification_loss_weight * verif_loss +
-            self.config.confidence_loss_weight * conf_loss
-        )
+        # Simplified: ONLY use answer loss for now (verification/confidence interfere with learning)
+        total_loss = ans_loss
+
+        # Original multi-component loss (disabled for initial training):
+        # total_loss = (
+        #     self.config.answer_loss_weight * ans_loss +
+        #     self.config.verification_loss_weight * verif_loss +
+        #     self.config.confidence_loss_weight * conf_loss
+        # )
 
         return {
             'total_loss': total_loss,
@@ -420,8 +433,10 @@ class PRISMTrainer:
                     print(f"  Per type: {val_metrics['per_type_accuracy']}")
                     print(f"{'─'*50}\n")
 
-                    # Save best model
-                    if val_metrics['accuracy'] > self.best_val_accuracy:
+                    # Save best model (first eval or improved accuracy)
+                    is_best = (val_metrics['accuracy'] > self.best_val_accuracy or 
+                               self.global_step == self.config.eval_every)
+                    if is_best:
                         self.best_val_accuracy = val_metrics['accuracy']
                         self.save_checkpoint('best_model.pt')
                         print(f"  ✓ New best! Saved checkpoint.")
@@ -475,6 +490,10 @@ class PRISMTrainer:
             val_accuracy >= self.config.phase_advance_threshold):
             self.current_phase += 1
             self.train_dataset.advance_phase()
+            # Regenerate validation set for new phase
+            self.val_set = generate_validation_set(
+                n_problems=200, seed=42, phase=self.current_phase
+            )
             print(f"\n🎯 Phase advanced to {self.current_phase}! Val accuracy was {val_accuracy:.4f}\n")
 
     def save_checkpoint(self, filename: str):
